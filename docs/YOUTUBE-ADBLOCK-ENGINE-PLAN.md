@@ -44,7 +44,7 @@ Guardrails:
 - Do not block YouTube page/API/media infrastructure merely because a hostname is Google-owned.
 - Explicitly protect the active player, video/audio media, captions, thumbnails, account/session endpoints and navigation required by playback.
 - Never synthesize an empty response for an unknown or failed rule decision; fail open.
-- Verify JNI ABIs, Android 9+ compatibility, filter-list update behavior, memory use and license obligations before adopting the dependency.
+- Verify JNI ABIs, Android 9+ compatibility, filter-list update behavior and memory use before adopting it. The upstream repository identifies its license as LGPL-2.1; review attribution, notice and redistribution obligations for the final APK.
 
 Do not use a VPN/DNS-only blocklist or blanket blocks for `youtube.com`, `youtubei.googleapis.com`, `ytimg.com` or `googlevideo.com` as the primary solution. Those broad rules can break search, player APIs, images or video delivery.
 
