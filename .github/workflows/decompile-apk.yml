@@ -27,7 +27,6 @@ jobs:
           java-version: "21"
 
       - name: Verify APK and prepare tools
-        id: prepare
         shell: bash
         run: |
           set -euo pipefail
@@ -45,7 +44,7 @@ jobs:
             file "$APK"
             echo
             echo "DEX files:"
-            unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?\\.dex$' || true
+            unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?\.dex$' || true
           } | tee "$GITHUB_WORKSPACE/out/report/apk-info.txt"
 
           curl --fail --location --retry 3 \
@@ -63,8 +62,7 @@ jobs:
           chmod +x "$JADX_BIN"
           echo "JADX_BIN=$JADX_BIN" >> "$GITHUB_ENV"
 
-      - name: Decode resources and smali with Apktool
-        id: apktool
+      - name: Decode resources and Smali with Apktool
         shell: bash
         run: |
           set -uo pipefail
@@ -78,7 +76,6 @@ jobs:
           exit 0
 
       - name: Decompile DEX to Java with JADX
-        id: jadx
         shell: bash
         run: |
           set -uo pipefail
@@ -91,38 +88,68 @@ jobs:
           echo "JADX exit code: $rc" | tee "$GITHUB_WORKSPACE/out/report/jadx-status.txt"
           exit 0
 
-      - name: Summarize decoded manifest
+      - name: Summarize decompilation
         if: always()
         shell: bash
         run: |
           python3 - <<'PY'
           import os
+          import re
           import xml.etree.ElementTree as ET
+          from pathlib import Path
 
-          path = "out/apktool/AndroidManifest.xml"
-          report = "out/report/manifest-summary.txt"
+          out = Path("out/report")
+          apktool_dir = Path("out/apktool")
+          jadx_dir = Path("out/jadx")
           ns = "{http://schemas.android.com/apk/res/android}"
-          with open(report, "w", encoding="utf-8") as out:
-              if not os.path.exists(path):
-                  out.write("Manifest was not decoded. See apktool.log.\\n")
-              else:
-                  root = ET.parse(path).getroot()
-                  out.write(f"package: {root.get('package', '')}\\n")
-                  for key in ("versionCode", "versionName"):
-                      out.write(f"{key}: {root.get(ns + key, '')}\\n")
-                  uses_sdk = root.find("uses-sdk")
-                  if uses_sdk is not None:
-                      out.write(f"minSdkVersion: {uses_sdk.get(ns + 'minSdkVersion', '')}\\n")
-                      out.write(f"targetSdkVersion: {uses_sdk.get(ns + 'targetSdkVersion', '')}\\n")
-                  out.write("\\nPermissions:\\n")
-                  for node in root:
-                      if node.tag.startswith("uses-permission"):
-                          out.write(f"- {node.get(ns + 'name', '')}\\n")
-                  out.write("\\nApplication attributes:\\n")
-                  app = root.find("application")
-                  if app is not None:
-                      for key, value in sorted(app.attrib.items()):
-                          out.write(f"{key}: {value}\\n")
+          manifest_path = apktool_dir / "AndroidManifest.xml"
+          report = []
+
+          if manifest_path.exists():
+              root = ET.parse(manifest_path).getroot()
+              report += [
+                  f"Package: {root.get('package', 'unknown')}",
+                  f"Compile SDK: {root.get(ns + 'compileSdkVersion', 'unknown')}",
+              ]
+              sdk = root.find("uses-sdk")
+              if sdk is not None:
+                  report += [
+                      f"Min SDK: {sdk.get(ns + 'minSdkVersion', 'unknown')}",
+                      f"Target SDK: {sdk.get(ns + 'targetSdkVersion', 'unknown')}",
+                  ]
+              report.append("")
+              report.append("Permissions:")
+              for node in root:
+                  if node.tag.startswith("uses-permission"):
+                      report.append(f"- {node.get(ns + 'name', '')}")
+              app = root.find("application")
+              if app is not None:
+                  report.append("")
+                  report.append("Application components:")
+                  for node in app:
+                      if node.tag in ("activity", "service", "receiver", "provider"):
+                          report.append(f"- {node.tag}: {node.get(ns + 'name', '')}")
+          else:
+              report.append("AndroidManifest.xml was not decoded; inspect apktool.log.")
+
+          java_count = len(list(jadx_dir.rglob("*.java")))
+          smali_count = len(list(apktool_dir.rglob("*.smali")))
+          try:
+              jadx_log = (out / "jadx.log").read_text(encoding="utf-8", errors="replace")
+          except OSError:
+              jadx_log = ""
+          match = re.search(r"finished with errors, count:\s*(\d+)", jadx_log)
+          error_count = match.group(1) if match else ("unknown" if "ERROR" in jadx_log else "0")
+
+          report += [
+              "",
+              "Decompilation summary:",
+              f"- Decompiled Java files: {java_count}",
+              f"- Smali files: {smali_count}",
+              f"- JADX internal error count reported in log: {error_count}",
+              "- Treat generated Java as best-effort; verify critical methods against Smali.",
+          ]
+          (out / "manifest-summary.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
           PY
 
       - name: Upload decompilation artifact
