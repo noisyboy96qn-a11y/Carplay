@@ -1,0 +1,136 @@
+name: Decompile YouTubeCar APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "YoutubeCar-v17-Personal.apk"
+      - ".github/workflows/decompile-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Verify APK and prepare tools
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$GITHUB_WORKSPACE/YoutubeCar-v17-Personal.apk"
+          test -s "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/out/report" "$GITHUB_WORKSPACE/out/apktool" "$GITHUB_WORKSPACE/out/jadx"
+
+          {
+            echo "APK: $(basename "$APK")"
+            echo "Size: $(stat -c '%s bytes' "$APK")"
+            echo "SHA-256:"
+            sha256sum "$APK"
+            echo
+            echo "File type:"
+            file "$APK"
+            echo
+            echo "DEX files:"
+            unzip -Z1 "$APK" | grep -E '^classes([0-9]+)?\\.dex$' || true
+          } | tee "$GITHUB_WORKSPACE/out/report/apk-info.txt"
+
+          curl --fail --location --retry 3 \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar" \
+            --output "$RUNNER_TEMP/apktool.jar"
+          echo "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423  $RUNNER_TEMP/apktool.jar" | sha256sum --check
+
+          curl --fail --location --retry 3 \
+            "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip" \
+            --output "$RUNNER_TEMP/jadx.zip"
+          mkdir -p "$RUNNER_TEMP/jadx"
+          unzip -q "$RUNNER_TEMP/jadx.zip" -d "$RUNNER_TEMP/jadx"
+          JADX_BIN="$(find "$RUNNER_TEMP/jadx" -type f -path '*/bin/jadx' -print -quit)"
+          test -n "$JADX_BIN"
+          chmod +x "$JADX_BIN"
+          echo "JADX_BIN=$JADX_BIN" >> "$GITHUB_ENV"
+
+      - name: Decode resources and smali with Apktool
+        id: apktool
+        shell: bash
+        run: |
+          set -uo pipefail
+          set +e
+          java -Xmx4g -jar "$RUNNER_TEMP/apktool.jar" d -f \
+            "$GITHUB_WORKSPACE/YoutubeCar-v17-Personal.apk" \
+            -o "$GITHUB_WORKSPACE/out/apktool" \
+            2>&1 | tee "$GITHUB_WORKSPACE/out/report/apktool.log"
+          rc=${PIPESTATUS[0]}
+          echo "Apktool exit code: $rc" | tee "$GITHUB_WORKSPACE/out/report/apktool-status.txt"
+          exit 0
+
+      - name: Decompile DEX to Java with JADX
+        id: jadx
+        shell: bash
+        run: |
+          set -uo pipefail
+          set +e
+          "$JADX_BIN" --deobf --show-bad-code \
+            -d "$GITHUB_WORKSPACE/out/jadx" \
+            "$GITHUB_WORKSPACE/YoutubeCar-v17-Personal.apk" \
+            2>&1 | tee "$GITHUB_WORKSPACE/out/report/jadx.log"
+          rc=${PIPESTATUS[0]}
+          echo "JADX exit code: $rc" | tee "$GITHUB_WORKSPACE/out/report/jadx-status.txt"
+          exit 0
+
+      - name: Summarize decoded manifest
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          path = "out/apktool/AndroidManifest.xml"
+          report = "out/report/manifest-summary.txt"
+          ns = "{http://schemas.android.com/apk/res/android}"
+          with open(report, "w", encoding="utf-8") as out:
+              if not os.path.exists(path):
+                  out.write("Manifest was not decoded. See apktool.log.\\n")
+              else:
+                  root = ET.parse(path).getroot()
+                  out.write(f"package: {root.get('package', '')}\\n")
+                  for key in ("versionCode", "versionName"):
+                      out.write(f"{key}: {root.get(ns + key, '')}\\n")
+                  uses_sdk = root.find("uses-sdk")
+                  if uses_sdk is not None:
+                      out.write(f"minSdkVersion: {uses_sdk.get(ns + 'minSdkVersion', '')}\\n")
+                      out.write(f"targetSdkVersion: {uses_sdk.get(ns + 'targetSdkVersion', '')}\\n")
+                  out.write("\\nPermissions:\\n")
+                  for node in root:
+                      if node.tag.startswith("uses-permission"):
+                          out.write(f"- {node.get(ns + 'name', '')}\\n")
+                  out.write("\\nApplication attributes:\\n")
+                  app = root.find("application")
+                  if app is not None:
+                      for key, value in sorted(app.attrib.items()):
+                          out.write(f"{key}: {value}\\n")
+          PY
+
+      - name: Upload decompilation artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: YoutubeCar-v17-decompiled
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 3
