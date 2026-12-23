@@ -49,7 +49,11 @@ jobs:
       - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools,platforms;android-37,build-tools;37.0.0,ndk;27.2.12479018"
+          packages: |
+            platform-tools
+            platforms;android-37
+            build-tools;37.0.0
+            ndk;27.2.12479018
 
       - name: Set up Rust targets
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -277,7 +281,7 @@ jobs:
           {
             echo "# YoutubeCar v17 additive ad-filter build"
             echo
-            echo "- Source APK SHA-256: `170bf51a4d536f08aff81cb4ea89eb743f780541f89669df697ce88d13a02a8e`"
+            echo "- Source APK SHA-256: 170bf51a4d536f08aff81cb4ea89eb743f780541f89669df697ce88d13a02a8e"
             echo "- Engine: Brave adblock-rust Android wrapper 0.1.3 (pinned source commit)"
             echo "- Rules: EasyList + EasyPrivacy downloaded on-device and cached for seven days"
             echo "- Integration: existing native blocker first; new filter only on the existing null fallback"
