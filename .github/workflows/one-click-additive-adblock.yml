@@ -261,14 +261,48 @@ jobs:
           done
 
           if [[ "$supplied" -eq 0 ]]; then
-            cp "$CANDIDATE" dist/YoutubeCar-v17-Personal-Adblock-UNSIGNED.apk
+            # User approved a fresh certificate. Generate a one-run key, sign using
+            # Android APK v1/v2/v3, verify the output, then erase the private key.
+            KEYSTORE="$RUNNER_TEMP/ytcar-one-time-signing.p12"
+            KEY_ALIAS="ytcar-personal-release"
+            KEY_PASSWORD="$(openssl rand -hex 32)"
+            keytool -genkeypair \
+              -keystore "$KEYSTORE" \
+              -storetype PKCS12 \
+              -storepass "$KEY_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -dname "CN=YTCar Personal Additive Build, OU=YTCar, O=Personal, C=VN" \
+              -keyalg RSA -keysize 3072 -validity 10000 -noprompt
+
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEY_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out dist/YoutubeCar-v17-Personal-Adblock.apk "$CANDIDATE"
+
+            "$APKSIGNER" verify --verbose --print-certs \
+              dist/YoutubeCar-v17-Personal-Adblock.apk > dist/CANDIDATE-SIGNATURE.txt
+            grep -q "Verified using v2 scheme.*: true" dist/CANDIDATE-SIGNATURE.txt
+            grep -q "Verified using v3 scheme.*: true" dist/CANDIDATE-SIGNATURE.txt
+            NEW_CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' dist/CANDIDATE-SIGNATURE.txt | head -n 1)"
+            test -n "$NEW_CERT"
+
             {
-              echo "SIGNING=UNSIGNED"
-              echo "The APK was built and aligned, but it is not installable as an update."
-              echo "Configure the original keystore secrets to produce an update-compatible APK."
+              echo "SIGNING=NEW_EPHEMERAL_CERTIFICATE"
+              echo "APK v1, v2 and v3 signatures were generated and verified."
+              echo "New certificate SHA-256: $NEW_CERT"
               echo "Original certificate SHA-256: $SOURCE_CERT"
+              echo "The private signing key was erased after signing. Future builds cannot update this install; they require uninstall/reinstall."
             } > dist/SIGNING-STATUS.txt
-            echo "::warning::No signing keystore secrets supplied; artifact will be unsigned."
+
+            # Do not publish unsigned or intermediate APKs.
+            rm -f "$KEYSTORE" "$CANDIDATE" dist/YoutubeCar-v17-Personal-Adblock-unsigned.apk
+            echo "Signed with a new one-time key; v2/v3 verification passed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
