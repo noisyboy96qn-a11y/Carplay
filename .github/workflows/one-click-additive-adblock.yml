@@ -108,6 +108,31 @@ jobs:
           # Compile the small public API wrapper from the pinned upstream source.
           cp work/adblock-rs/adblock/src/main/java/org/mlm/adblock/AdblockEngine.kt "$BRIDGE/src/main/kotlin/org/mlm/adblock/"
           cp work/adblock-rs/adblock/src/main/java/org/mlm/adblock/RequestTypeMapper.kt "$BRIDGE/src/main/kotlin/org/mlm/adblock/"
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("work/bridge/src/main/kotlin/org/mlm/adblock/AdblockEngine.kt")
+          text = source.read_text(encoding="utf-8")
+          old = """    fun deserializeFrom(file: File): Boolean = try {
+                  if (!file.exists()) return false
+                  nativeDeserialize(nativePtr, file.readBytes())
+              } catch (_: Exception) {
+                  false
+              }"""
+          new = """    fun deserializeFrom(file: File): Boolean {
+                  return try {
+                      if (!file.exists()) {
+                          false
+                      } else {
+                          nativeDeserialize(nativePtr, file.readBytes())
+                      }
+                  } catch (_: Exception) {
+                      false
+                  }
+              }"""
+          if text.count(old) != 1:
+              raise SystemExit("Pinned AdblockEngine.kt changed; refusing unverified source patch")
+          source.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PY
           cp tools/additive-adblock/YTCarAdblockBridge.kt "$BRIDGE/src/main/kotlin/com/ltdat/ytcar/adblock/"
           cp tools/additive-adblock/YTCarAdblockApplication.kt "$BRIDGE/src/main/kotlin/com/ltdat/ytcar/adblock/"
           cp tools/additive-adblock/build.gradle.kts tools/additive-adblock/settings.gradle.kts "$BRIDGE/"
