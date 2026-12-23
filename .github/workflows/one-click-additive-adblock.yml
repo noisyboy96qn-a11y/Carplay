@@ -25,7 +25,7 @@ jobs:
       YTCAR_KEYSTORE_BASE64: ${{ secrets.YTCAR_KEYSTORE_BASE64 }}
       YTCAR_KEYSTORE_PASSWORD: ${{ secrets.YTCAR_KEYSTORE_PASSWORD }}
       YTCAR_KEY_ALIAS: ${{ secrets.YTCAR_KEY_ALIAS }}
-      YTCAR_KEY_PASSWORD: ${{ secrets.YTCAR_KEY_PASSWORD }
+      YTCAR_KEY_PASSWORD: ${{ secrets.YTCAR_KEY_PASSWORD }}
 
     steps:
       - name: Checkout YoutubeCar APK and integration sources
@@ -96,10 +96,10 @@ jobs:
 
       - name: Compile additive bridge using the APK's Kotlin runtime generation
         shell: bash
-        env:
-          ANDROID_JAR: ${{ env.ANDROID_HOME }}/platforms/android-37/android.jar
         run: |
           set -euo pipefail
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-37/android.jar"
+          export ANDROID_JAR
           test -s "$ANDROID_JAR"
           BRIDGE="$GITHUB_WORKSPACE/work/bridge"
           mkdir -p "$BRIDGE/src/main/kotlin/org/mlm/adblock" "$BRIDGE/src/main/kotlin/com/ltdat/ytcar/adblock"
