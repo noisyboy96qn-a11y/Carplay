@@ -49,7 +49,7 @@ jobs:
       - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-37 build-tools;37.0.0 ndk;27.2.12479018"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018"
 
       - name: Set up Rust targets
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -83,6 +83,7 @@ jobs:
           set -euo pipefail
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > work/adblock-rs/local.properties
           cd work/adblock-rs
+          sed -i 's/^compileSdk = "37"$/compileSdk = "36"/' gradle/libs.versions.toml
           ./gradlew :adblock:assembleRelease -PrebuildRust=true --no-daemon
           AAR="adblock/build/outputs/aar/adblock-release.aar"
           test -s "$AAR"
@@ -98,7 +99,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ANDROID_JAR="$ANDROID_HOME/platforms/android-37/android.jar"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
           export ANDROID_JAR
           test -s "$ANDROID_JAR"
           BRIDGE="$GITHUB_WORKSPACE/work/bridge"
