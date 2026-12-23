@@ -1,0 +1,366 @@
+name: Brave adblock engine - YoutubeCar v17
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - project/brave-adblock-engine
+    paths:
+      - ".github/workflows/brave-adblock-engine.yml"
+      - "projects/brave-adblock/**"
+      - "YoutubeCar-v17-Personal.apk"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ytcar-brave-adblock-engine
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build isolated Brave adblock APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      YTCAR_KEYSTORE_BASE64: \${{ secrets.YTCAR_KEYSTORE_BASE64 }}
+      YTCAR_KEYSTORE_PASSWORD: \${{ secrets.YTCAR_KEYSTORE_PASSWORD }}
+      YTCAR_KEY_ALIAS: \${{ secrets.YTCAR_KEY_ALIAS }}
+      YTCAR_KEY_PASSWORD: \${{ secrets.YTCAR_KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout immutable APK and isolated project
+        uses: actions/checkout@v7
+
+      - name: Verify immutable source APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s YoutubeCar-v17-Personal.apk
+          echo "170bf51a4d536f08aff81cb4ea89eb743f780541f89669df697ce88d13a02a8e  YoutubeCar-v17-Personal.apk" | sha256sum --check
+          mkdir -p work dist
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018"
+
+      - name: Set up Rust targets
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        shell: bash
+        run: cargo install cargo-ndk --locked
+
+      - name: Download and verify pinned Apktool
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar" \
+            --output "$RUNNER_TEMP/apktool.jar"
+          echo "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423  $RUNNER_TEMP/apktool.jar" | sha256sum --check
+
+      - name: Checkout pinned Android JNI wrapper for Brave adblock-rust
+        uses: actions/checkout@v7
+        with:
+          repository: mlm-games/adblock-rs-kt-wrapper
+          ref: ef24e5a4f70bae15463aa9af99981e908e9da5ef
+          path: work/adblock-rs
+
+      - name: Build Brave native engine for all Android ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > work/adblock-rs/local.properties
+          cd work/adblock-rs
+          sed -i 's/^compileSdk = "37"$/compileSdk = "36"/' gradle/libs.versions.toml
+          ./gradlew :adblock:assembleRelease -PrebuildRust=true --no-daemon
+          AAR="adblock/build/outputs/aar/adblock-release.aar"
+          test -s "$AAR"
+          mkdir -p "$GITHUB_WORKSPACE/work/aar"
+          unzip -q "$AAR" 'jni/*' -d "$GITHUB_WORKSPACE/work/aar"
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            test -s "$GITHUB_WORKSPACE/work/aar/jni/$abi/libadblock_ffi.so"
+          done
+          cp LICENSE "$GITHUB_WORKSPACE/dist/ADBLOCK-RUST-MPL-2.0-LICENSE.txt"
+          echo "Brave adblock-rust native library built for all four Android ABIs." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile isolated Kotlin/JNI bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          export ANDROID_JAR
+          test -s "$ANDROID_JAR"
+          BRIDGE="$GITHUB_WORKSPACE/work/bridge"
+          mkdir -p "$BRIDGE/src/main/kotlin/org/mlm/adblock" "$BRIDGE/src/main/kotlin/com/ltdat/ytcar/adblock"
+
+          cp work/adblock-rs/adblock/src/main/java/org/mlm/adblock/AdblockEngine.kt "$BRIDGE/src/main/kotlin/org/mlm/adblock/"
+          cp work/adblock-rs/adblock/src/main/java/org/mlm/adblock/RequestTypeMapper.kt "$BRIDGE/src/main/kotlin/org/mlm/adblock/"
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("work/bridge/src/main/kotlin/org/mlm/adblock/AdblockEngine.kt")
+          text = source.read_text(encoding="utf-8")
+          old = """    fun deserializeFrom(file: File): Boolean = try {
+                  if (!file.exists()) return false
+                  nativeDeserialize(nativePtr, file.readBytes())
+              } catch (_: Exception) {
+                  false
+              }"""
+          new = """    fun deserializeFrom(file: File): Boolean {
+                  return try {
+                      if (!file.exists()) {
+                          false
+                      } else {
+                          nativeDeserialize(nativePtr, file.readBytes())
+                      }
+                  } catch (_: Exception) {
+                      false
+                  }
+              }"""
+          if text.count(old) != 1:
+              raise SystemExit("Pinned AdblockEngine.kt changed; refusing an unverified source edit")
+          source.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PY
+
+          cp projects/brave-adblock/YTCarAdblockBridge.kt "$BRIDGE/src/main/kotlin/com/ltdat/ytcar/adblock/"
+          cp projects/brave-adblock/YTCarAdblockApplication.kt "$BRIDGE/src/main/kotlin/com/ltdat/ytcar/adblock/"
+          cp projects/brave-adblock/build.gradle.kts projects/brave-adblock/settings.gradle.kts "$BRIDGE/"
+
+          cp work/adblock-rs/gradlew "$BRIDGE/gradlew"
+          mkdir -p "$BRIDGE/gradle/wrapper"
+          cp work/adblock-rs/gradle/wrapper/gradle-wrapper.jar "$BRIDGE/gradle/wrapper/"
+          cat > "$BRIDGE/gradle/wrapper/gradle-wrapper.properties" <<'EOF'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          networkTimeout=10000
+          validateDistributionUrl=true
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+          chmod +x "$BRIDGE/gradlew"
+
+          cd "$BRIDGE"
+          ./gradlew classes --no-daemon
+
+          KOTLIN_STDLIB="$(find "$HOME/.gradle/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.2.0" -name '*.jar' -print -quit)"
+          test -n "$KOTLIN_STDLIB"
+          D8="$(find "$ANDROID_HOME/build-tools" -type f -name d8 -print -quit)"
+          test -n "$D8"
+          mkdir -p "$GITHUB_WORKSPACE/work/dex"
+          mapfile -t CLASS_FILES < <(find build/classes/kotlin/main -type f -name '*.class' -print)
+          test "\${#CLASS_FILES[@]}" -gt 0
+          "$D8" --min-api 28 --lib "$ANDROID_JAR" --classpath "$KOTLIN_STDLIB" \
+            --output "$GITHUB_WORKSPACE/work/dex" "\${CLASS_FILES[@]}"
+          test -s "$GITHUB_WORKSPACE/work/dex/classes.dex"
+          echo "New bridge compiled as one separate DEX file." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Decode APK and apply the single additive fallback hook
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -Xmx4g -jar "$RUNNER_TEMP/apktool.jar" d -f \
+            YoutubeCar-v17-Personal.apk -o work/decoded
+
+          cd work/decoded
+          sha256sum assets/player-bridge.js \
+            smali/com/otonoj1301/ytcar/mod/MediaButtonHelper.smali \
+            > "$GITHUB_WORKSPACE/work/preserved-files.sha256"
+          cd "$GITHUB_WORKSPACE"
+
+          python3 projects/brave-adblock/patch_apk.py work/decoded
+
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            mkdir -p "work/decoded/lib/$abi"
+            cp "work/aar/jni/$abi/libadblock_ffi.so" "work/decoded/lib/$abi/"
+          done
+          mkdir -p work/decoded/assets/adblock
+          cp work/adblock-rs/LICENSE work/decoded/assets/adblock/LICENSE-MPL-2.0.txt
+
+          cd work/decoded
+          sha256sum --check "$GITHUB_WORKSPACE/work/preserved-files.sha256"
+          cd "$GITHUB_WORKSPACE"
+
+      - name: Rebuild and validate isolated APK package
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -Xmx4g -jar "$RUNNER_TEMP/apktool.jar" b work/decoded \
+            -o dist/YoutubeCar-v17-Personal-Brave-Adblock-unsigned.apk
+
+          cp work/dex/classes.dex work/classes4.dex
+          (cd work && zip -0 -X -q "$GITHUB_WORKSPACE/dist/YoutubeCar-v17-Personal-Brave-Adblock-unsigned.apk" classes4.dex)
+
+          (cd work/decoded && zip -0 -X -q \
+            "$GITHUB_WORKSPACE/dist/YoutubeCar-v17-Personal-Brave-Adblock-unsigned.apk" \
+            lib/armeabi-v7a/libadblock_ffi.so \
+            lib/arm64-v8a/libadblock_ffi.so \
+            lib/x86/libadblock_ffi.so \
+            lib/x86_64/libadblock_ffi.so)
+
+          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -type f -name zipalign -print -quit)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print -quit)"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt -print -quit)"
+          test -n "$ZIPALIGN" && test -n "$APKSIGNER" && test -n "$AAPT"
+
+          "$ZIPALIGN" -f -p 4 \
+            dist/YoutubeCar-v17-Personal-Brave-Adblock-unsigned.apk \
+            dist/YoutubeCar-v17-Personal-Brave-Adblock-aligned.apk
+          unzip -t dist/YoutubeCar-v17-Personal-Brave-Adblock-aligned.apk
+          "$AAPT" dump badging dist/YoutubeCar-v17-Personal-Brave-Adblock-aligned.apk \
+            > dist/APK-MANIFEST-REPORT.txt
+          grep -q "package: name='com.ltdat.ytcar'" dist/APK-MANIFEST-REPORT.txt
+
+          python3 - <<'PY'
+          from zipfile import ZipFile, ZIP_STORED
+          apk = "dist/YoutubeCar-v17-Personal-Brave-Adblock-aligned.apk"
+          with ZipFile(apk) as z:
+              names = set(z.namelist())
+              assert {"classes.dex", "classes2.dex", "classes3.dex", "classes4.dex"} <= names
+              for abi in ("armeabi-v7a", "arm64-v8a", "x86", "x86_64"):
+                  name = f"lib/{abi}/libadblock_ffi.so"
+                  assert name in names, f"missing {name}"
+                  assert z.getinfo(name).compress_type == ZIP_STORED, f"{name} is compressed"
+              assert z.getinfo("classes4.dex").compress_type == ZIP_STORED
+          print("APK ZIP, DEX and four-ABI packaging checks passed.")
+          PY
+
+      - name: Sign APK and verify certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print -quit)"
+          SOURCE="YoutubeCar-v17-Personal.apk"
+          CANDIDATE="dist/YoutubeCar-v17-Personal-Brave-Adblock-aligned.apk"
+          SIGNED="dist/YoutubeCar-v17-Personal-Brave-Adblock.apk"
+          KEYSTORE=""
+
+          trap 'if [[ -n "$KEYSTORE" ]]; then rm -f "$KEYSTORE"; fi' EXIT
+
+          "$APKSIGNER" verify --verbose --print-certs "$SOURCE" > dist/SOURCE-SIGNATURE.txt
+          SOURCE_CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' dist/SOURCE-SIGNATURE.txt | head -n 1 | tr -d ':\r\n' | tr '[:upper:]' '[:lower:]')"
+          test -n "$SOURCE_CERT"
+
+          supplied=0
+          for value in "$YTCAR_KEYSTORE_BASE64" "$YTCAR_KEYSTORE_PASSWORD" "$YTCAR_KEY_ALIAS" "$YTCAR_KEY_PASSWORD"; do
+            if [[ -n "$value" ]]; then supplied=$((supplied + 1)); fi
+          done
+
+          if [[ "$supplied" -eq 0 ]]; then
+            KEYSTORE="$RUNNER_TEMP/ytcar-brave-one-time.p12"
+            KEY_ALIAS="ytcar-brave-personal"
+            KEY_PASSWORD="$(openssl rand -hex 32)"
+            keytool -genkeypair \
+              -keystore "$KEYSTORE" \
+              -storetype PKCS12 \
+              -storepass "$KEY_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -dname "CN=YTCar Brave Adblock Build, OU=Personal, O=YTCar, C=VN" \
+              -keyalg RSA -keysize 3072 -validity 10000 -noprompt
+
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEY_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$SIGNED" "$CANDIDATE"
+
+            "$APKSIGNER" verify --verbose --print-certs "$SIGNED" > dist/CANDIDATE-SIGNATURE.txt
+            NEW_CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' dist/CANDIDATE-SIGNATURE.txt | head -n 1)"
+            test -n "$NEW_CERT"
+
+            {
+              echo "SIGNING=NEW_EPHEMERAL_CERTIFICATE"
+              echo "Signature verification: PASSED"
+              echo "New certificate SHA-256: $NEW_CERT"
+              echo "Original certificate SHA-256: $SOURCE_CERT"
+              echo "The one-run private key is destroyed after this job."
+              echo "This APK requires uninstall/reinstall and cannot receive in-place updates from later builds."
+            } > dist/SIGNING-STATUS.txt
+            echo "Signed with a one-run certificate and apksigner verification passed." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$supplied" -eq 4 ]]; then
+            KEYSTORE="$RUNNER_TEMP/ytcar-original.p12"
+            printf '%s' "$YTCAR_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$YTCAR_KEY_ALIAS" \
+              --ks-pass "pass:$YTCAR_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$YTCAR_KEY_PASSWORD" \
+              --out "$SIGNED" "$CANDIDATE"
+
+            "$APKSIGNER" verify --verbose --print-certs "$SIGNED" > dist/CANDIDATE-SIGNATURE.txt
+            CANDIDATE_CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' dist/CANDIDATE-SIGNATURE.txt | head -n 1 | tr -d ':\r\n' | tr '[:upper:]' '[:lower:]')"
+            if [[ "$SOURCE_CERT" != "$CANDIDATE_CERT" ]]; then
+              echo "::error::Signing certificate mismatch. Refusing to publish an incompatible update APK."
+              echo "SIGNING=MISMATCH" > dist/SIGNING-STATUS.txt
+              exit 1
+            fi
+            echo "SIGNING=ORIGINAL_CERTIFICATE_VERIFIED" > dist/SIGNING-STATUS.txt
+            echo "Signed with the original app certificate; update compatibility verified." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Configure either zero or all four YTCAR signing secrets."
+            exit 1
+          fi
+
+          test -s "$SIGNED"
+          rm -f "$CANDIDATE" dist/YoutubeCar-v17-Personal-Brave-Adblock-unsigned.apk
+
+      - name: Write non-regression report
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "# YoutubeCar v17 - Brave adblock-rust additive build"
+            echo
+            echo "- Source APK SHA-256: 170bf51a4d536f08aff81cb4ea89eb743f780541f89669df697ce88d13a02a8e"
+            echo "- Engine: Brave adblock-rust via pinned Android JNI wrapper commit ef24e5a4f70bae15463aa9af99981e908e9da5ef"
+            echo "- License: MPL-2.0; license included in the APK and artifact"
+            echo "- Rules: EasyList + EasyPrivacy; downloaded in background and cached for seven days"
+            echo "- Hook: existing app interception first; Brave engine only on the existing null fallback"
+            echo "- Protected: main-frame navigation, media, fonts, player bridge and YouTube media/API hostnames"
+            echo "- Failure mode: engine unavailable, uncertain decision or error => fail open"
+            echo "- No new Android permission, VPN, DNS change, UI or player JavaScript modification"
+            echo
+            echo "## Preserved files"
+            if [[ -f work/preserved-files.sha256 ]]; then
+              cat work/preserved-files.sha256
+              (cd work/decoded && sha256sum --check "$GITHUB_WORKSPACE/work/preserved-files.sha256") || true
+            fi
+            echo
+            echo "## Signing"
+            cat dist/SIGNING-STATUS.txt 2>/dev/null || echo "Signing did not complete."
+            echo
+            echo "## Limitation"
+            echo "This filters requests matching third-party network rules. It does not guarantee removal of YouTube server-delivered in-stream ads. Protected YouTube/media hosts are intentionally allowed to preserve playback."
+            echo "Static CI checks do not replace testing on the target Android head unit."
+          } > dist/BUILD-REPORT.md
+
+      - name: Upload Brave APK and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: YoutubeCar-v17-Brave-Adblock-Engine
+          path: |
+            dist/*.apk
+            dist/*.txt
+            dist/*.md
+          if-no-files-found: warn
+          retention-days: 30
+          compression-level: 1
